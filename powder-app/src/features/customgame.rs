@@ -15,11 +15,49 @@ struct Status {
     done: bool,
     error: Option<String>,
     game_id: Option<String>,
+    /// the batch's final training: what it's on and how far overall (0-100)
+    train: Option<(String, f32)>,
+}
+
+/// Training progress from the engine's lines: checking the pictures (0-45%), reading them
+/// (45-80%), fitting the event model (80-95%), then the fight model (95-100%).
+fn train_progress(line: &str) -> Option<(String, f32)> {
+    let frac = |rest: &str| -> Option<(u64, u64)> {
+        let t = rest.split_whitespace().next()?;
+        let (a, b) = t.split_once('/')?;
+        Some((a.parse().ok()?, b.parse().ok()?))
+    };
+    let stage = |label: &str, lo: f32, hi: f32, done: u64, total: u64| {
+        let f = if total == 0 { 1.0 } else { done as f32 / total as f32 };
+        (format!("{label} {done} of {total}"), lo + (hi - lo) * f.min(1.0))
+    };
+    if let Some(r) = line.split("checking pictures ").nth(1) {
+        let (a, b) = frac(r)?;
+        return Some(stage("Step 1 of 4: checking pictures", 0.0, 45.0, a, b));
+    }
+    if let Some(r) = line.split("reading pictures ").nth(1) {
+        let (a, b) = frac(r)?;
+        return Some(stage("Step 2 of 4: reading pictures", 45.0, 80.0, a, b));
+    }
+    if let Some(r) = line.split("[model] training ").nth(1) {
+        let p: f32 = r.trim_end_matches('%').trim().parse().ok()?;
+        return Some((format!("Step 3 of 4: training the event model ({p:.0}%)"), 80.0 + 15.0 * p / 100.0));
+    }
+    if line.contains("[fight]") {
+        return Some(("Step 4 of 4: training the fight model".into(), 95.0));
+    }
+    None
 }
 
 fn status() -> &'static Mutex<Status> {
     static S: OnceLock<Mutex<Status>> = OnceLock::new();
     S.get_or_init(|| Mutex::new(Status::default()))
+}
+
+fn chrono_now() -> String {
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let (h, m, sec) = ((t / 3600) % 24, (t / 60) % 60, t % 60);
+    format!("[{h:02}:{m:02}:{sec:02}Z]")
 }
 
 pub fn engine() -> Option<PathBuf> {
@@ -31,12 +69,75 @@ pub fn engine() -> Option<PathBuf> {
         .find(|p| p.exists())
 }
 
+/// Everything Add Game / Model Creation prints also goes to a file next to powder-rs.log, so a
+/// long batch can be read back in full (the dialog only keeps the last lines).
+pub fn log_file() -> PathBuf {
+    super::app_data().join("add-game.log")
+}
+
 fn push(line: &str) {
+    {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log_file()) {
+            let _ = writeln!(f, "{} {line}", chrono_now());
+        }
+    }
     let mut s = status().lock();
+    if s.train.is_some() {
+        if let Some((label, pct)) = train_progress(line) {
+            // never goes backwards (a step can print its lines again)
+            let pct = pct.max(s.train.as_ref().map(|t| t.1).unwrap_or(0.0));
+            s.train = Some((label, pct));
+        }
+    }
     s.log.push(line.to_string());
     if s.log.len() > 400 {
         s.log.remove(0);
     }
+}
+
+/// The YouTube video id of a link (youtu.be/ID, watch?v=ID, shorts/ID).
+fn youtube_id(link: &str) -> Option<String> {
+    let l = link.trim();
+    let after = if let Some(i) = l.find("v=") {
+        &l[i + 2..]
+    } else if let Some(i) = l.find("youtu.be/") {
+        &l[i + 9..]
+    } else if let Some(i) = l.find("/shorts/") {
+        &l[i + 8..]
+    } else {
+        return None;
+    };
+    let id: String = after.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
+    (id.len() >= 6).then_some(id)
+}
+
+fn used_ids_path(gid: &str) -> PathBuf {
+    super::community::games_dir().join("_work").join(gid).join("youtube-ids.json")
+}
+fn used_ids(gid: &str) -> Vec<String> {
+    std::fs::read(used_ids_path(gid)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+fn add_used_id(gid: &str, id: &str) {
+    let mut v = used_ids(gid);
+    if !v.iter().any(|x| x == id) {
+        v.push(id.to_string());
+        let _ = std::fs::write(used_ids_path(gid), serde_json::to_vec(&v).unwrap_or_default());
+    }
+}
+
+/// This video file was already used for the game (an earlier scan of a file the same size, under
+/// another name - e.g. the same YouTube video from another link).
+fn already_used(gid: &str, video: &str) -> bool {
+    let Ok(size) = std::fs::metadata(video).map(|m| m.len()) else { return false };
+    let suffix = format!("_{size:x}");
+    let stem: String = std::path::Path::new(video).file_stem().map(|s| s.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).take(20).collect()).unwrap_or_default();
+    std::fs::read_dir(super::community::games_dir().join("_work").join(gid).join("videos"))
+        .map(|rd| rd.flatten().any(|e| {
+            let n = e.file_name().to_string_lossy().to_string();
+            n.ends_with(&suffix) && !n.starts_with(&stem)
+        }))
+        .unwrap_or(false)
 }
 
 fn is_link(v: &str) -> bool {
@@ -79,6 +180,16 @@ pub fn start(title: &str, videos: &[String], add_to: Option<&str>, model: bool, 
         }
         *s = Status { running: true, ..Default::default() };
     }
+    // keep the file from growing forever: start over when it passes ~20 MB
+    if std::fs::metadata(log_file()).map(|m| m.len() > 20_000_000).unwrap_or(false) {
+        let _ = std::fs::remove_file(log_file());
+    }
+    push(&format!("========== {} video(s) started ==========", videos.len()));
+    // keep the file from growing forever: start over when it passes ~20 MB
+    if std::fs::metadata(log_file()).map(|m| m.len() > 20_000_000).unwrap_or(false) {
+        let _ = std::fs::remove_file(log_file());
+    }
+    push(&format!("========== {} video(s) started ==========", videos.len()));
     let Some(eng) = engine() else {
         let mut s = status().lock();
         s.running = false;
@@ -101,9 +212,14 @@ pub fn start(title: &str, videos: &[String], add_to: Option<&str>, model: bool, 
         {
             let ready = ready.clone();
             let videos = videos.clone();
+            let known = add_to.as_deref().map(used_ids).unwrap_or_default();
             std::thread::spawn(move || {
                 for (i, v) in videos.iter().enumerate() {
                     if is_link(v) {
+                        if youtube_id(v).map(|id| known.contains(&id)).unwrap_or(false) {
+                            ready.lock()[i] = Some(Err("already used for this game (skipped)".into()));
+                            continue;
+                        }
                         let r = download(v, i + 1, total);
                         ready.lock()[i] = Some(r);
                     }
@@ -133,7 +249,7 @@ pub fn start(title: &str, videos: &[String], add_to: Option<&str>, model: bool, 
                         scan_state.lock()[i] = 2;
                         continue;
                     };
-                    let mut c = Command::new(&eng);
+                    let mut c = super::rwrec::engine_cmd(&eng);
                     c.current_dir(eng.parent().unwrap()).arg("add-game").arg(&v).arg("--add-to").arg(&gid).arg("--scan-only").arg("--powder").arg(&root);
                     if let Some(f) = &ffmpeg {
                         c.arg("--ffmpeg").arg(f);
@@ -171,6 +287,11 @@ pub fn start(title: &str, videos: &[String], add_to: Option<&str>, model: bool, 
                 }
             };
             let name = std::path::Path::new(&v).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
+            if add_to.as_deref().map(|g| already_used(g, &v)).unwrap_or(false) {
+                push(&format!("[{}/{total}] {name}: this video was already used for this game - skipped", i + 1));
+                continue;
+            }
+            let last = i + 1 == total;
             // wait for this video's parallel scan
             let mut prescanned = false;
             if scans_started {
@@ -186,7 +307,7 @@ pub fn start(title: &str, videos: &[String], add_to: Option<&str>, model: bool, 
             if total > 1 {
                 push(&format!("===== video {}/{total}: {name}{} =====", i + 1, if prescanned { " (already scanned)" } else { "" }));
             }
-            let mut c = Command::new(&eng);
+            let mut c = super::rwrec::engine_cmd(&eng);
             c.current_dir(eng.parent().unwrap()).arg("add-game").arg(&v).arg("--powder").arg(&root);
             if let Some(a) = &add_to {
                 c.arg("--add-to").arg(a);
@@ -202,6 +323,10 @@ pub fn start(title: &str, videos: &[String], add_to: Option<&str>, model: bool, 
             c.arg("--overwrite").stdout(Stdio::piped()).stderr(Stdio::piped());
             if prescanned {
                 c.arg("--reuse-scan");
+            }
+            // batches: the test analysis only on the last video
+            if total > 1 && !last {
+                c.arg("--no-test");
             }
             if model {
                 // the model must learn from what the text reading found, not from its own guesses
@@ -228,6 +353,11 @@ pub fn start(title: &str, videos: &[String], add_to: Option<&str>, model: bool, 
                         Ok(n) => push(&format!("used {tid}'s events as a template ({n} events)")),
                         Err(e) => push(&format!("couldn't use the template: {e:#}")),
                     }
+                    // a Rewind copy of a game Powder supports: Powder's own model teaches the new one
+                    if model && !super::community::games_dir().join(tid).join("game.json").exists() {
+                        let _ = std::fs::write(super::community::games_dir().join(&gid).join("teacher.json"), json!({"official": tid}).to_string());
+                        push(&format!("Powder's {tid} model will teach this game's Rewind model"));
+                    }
                 }
             } else {
                 match super::gameedit::reapply(&gid) {
@@ -238,10 +368,17 @@ pub fn start(title: &str, videos: &[String], add_to: Option<&str>, model: bool, 
             }
             if model {
                 push("Model Creation: saving training pictures and training the model...");
-                let mut m = Command::new(&eng);
+                let mut m = super::rwrec::engine_cmd(&eng);
                 m.current_dir(eng.parent().unwrap()).arg("model-train").arg(&v).arg("--id").arg(&gid).arg("--dir").arg(super::community::games_dir());
+                // batches: save each video's pictures, train once at the end
+                if total > 1 {
+                    m.arg("--no-fit");
+                }
                 if let Some(f) = &ffmpeg {
                     m.arg("--ffmpeg").arg(f);
+                }
+                if let Some(labels) = teacher_labels(&gid, &v) {
+                    m.arg("--teacher").arg(labels);
                 }
                 m.stdout(Stdio::piped()).stderr(Stdio::piped());
                 crate::gpu::HiddenExt::creation_flags_hidden(&mut m);
@@ -251,10 +388,15 @@ pub fn start(title: &str, videos: &[String], add_to: Option<&str>, model: bool, 
                     Err(e) => push(&format!("couldn't start training: {e}")),
                 }
             }
-            match mark_analysed(&gid, &v) {
+            if let Some(id) = is_link(&videos[i]).then(|| youtube_id(&videos[i])).flatten() {
+                add_used_id(&gid, &id);
+            }
+            if !(total > 1 && !last) {
+                match mark_analysed(&gid, &v) {
                 Ok(true) => push("saved the analysis of this video: its highlights are ready (no need to run AI analysis again)"),
                 Ok(false) => {}
                 Err(e) => push(&format!("couldn't save the analysis for this video: {e:#}")),
+                }
             }
             // the next videos improve the same game
             if parallel && !scans_started && i + 1 < total {
@@ -263,6 +405,29 @@ pub fn start(title: &str, videos: &[String], add_to: Option<&str>, model: bool, 
             }
             add_to = Some(gid);
             done_ok += 1;
+        }
+        // batches: check the pictures and train the models once, with every video's pictures
+        if model && total > 1 && done_ok > 0 {
+            if let Some(gid) = add_to.clone() {
+                push("===== all videos added: checking the pictures and training the models =====");
+                status().lock().train = Some(("Starting the training".into(), 0.0));
+                let mut m = super::rwrec::engine_cmd(&eng);
+                m.current_dir(eng.parent().unwrap()).arg("model-train").arg("--id").arg(&gid).arg("--dir").arg(super::community::games_dir());
+                if let Some(f) = &ffmpeg {
+                    m.arg("--ffmpeg").arg(f);
+                }
+                m.stdout(Stdio::piped()).stderr(Stdio::piped());
+                crate::gpu::HiddenExt::creation_flags_hidden(&mut m);
+                let r = run_streaming(&mut m);
+                if matches!(r, Ok(ref s) if s.success()) {
+                    status().lock().train = Some(("Training finished".into(), 100.0));
+                }
+                match r {
+                    Ok(s) if s.success() => push("models updated"),
+                    Ok(_) => push("training didn't finish (see above) - the game still works with text reading"),
+                    Err(e) => push(&format!("couldn't start training: {e}")),
+                }
+            }
         }
         // pick up the new game everywhere
         super::games::refresh(&super::ctx().host, super::ctx());
@@ -288,7 +453,7 @@ pub fn retrain(id: &str) -> Value {
         if s.running {
             return json!({"error": "already running"});
         }
-        *s = Status { running: true, game_id: Some(id.to_string()), ..Default::default() };
+        *s = Status { running: true, game_id: Some(id.to_string()), train: Some(("Starting the training".into(), 0.0)), ..Default::default() };
     }
     let Some(eng) = engine() else {
         let mut s = status().lock();
@@ -300,7 +465,7 @@ pub fn retrain(id: &str) -> Value {
     let id = id.to_string();
     std::thread::spawn(move || {
         push("Checking the training pictures and retraining the model...");
-        let mut m = Command::new(&eng);
+        let mut m = super::rwrec::engine_cmd(&eng);
         m.current_dir(eng.parent().unwrap()).arg("model-train").arg("--id").arg(&id).arg("--dir").arg(super::community::games_dir());
         if let Some(f) = crate::media::ffmpeg() {
             m.arg("--ffmpeg").arg(f);
@@ -321,7 +486,7 @@ pub fn retrain(id: &str) -> Value {
 /// Undo the picture checks for a game and lock its folders as sorted by hand.
 pub fn restore(id: &str) -> Value {
     let Some(eng) = engine() else { return json!({"ok": false, "error": "engine missing"}) };
-    let mut c = Command::new(&eng);
+    let mut c = super::rwrec::engine_cmd(&eng);
     c.current_dir(eng.parent().unwrap()).arg("model-restore").arg("--id").arg(id).arg("--dir").arg(super::community::games_dir());
     crate::gpu::HiddenExt::creation_flags_hidden(&mut c);
     match c.output() {
@@ -338,6 +503,7 @@ fn run_streaming(c: &mut Command) -> std::io::Result<std::process::ExitStatus> {
 
 /// the same, with every line marked (for scans running alongside)
 fn run_streaming_tagged(c: &mut Command, tag: Option<String>) -> std::io::Result<std::process::ExitStatus> {
+    super::rwrec::before_background_step(c);
     let tag = tag.unwrap_or_default();
     let tag2 = tag.clone();
     c.spawn().and_then(|mut child| {
@@ -373,6 +539,52 @@ fn run_streaming_tagged(c: &mut Command, tag: Option<String>) -> std::io::Result
     })
 }
 
+#[cfg(test)]
+mod streak_tests {
+    use super::*;
+    #[test]
+    fn streak_kills_are_dropped() {
+        let ev = |n: &str, t: f64| json!({"eventName": n, "startTimeMs": t * 1000.0});
+        let f = |shots: u64, r: u64| json!({"shots": shots, "ammoReadings": r});
+        let ve = vec![ev("kill", 10.0), ev("kill", 100.0), ev("kill", 110.0), ev("doubleKill", 112.0), ev("kill", 300.0), ev("headshot", 101.0)];
+        let found = vec![f(3, 8), f(0, 8), f(0, 8), f(0, 6), f(0, 8), f(0, 8)];
+        // 100/110/112 are a streak's kills; 300 alone (grenade) stays; 10 had shots; headshots aren't checked
+        assert_eq!(streak_kills(&ve, &found), vec![1, 2, 3]);
+        // hardcore: no ammo readings, nothing dropped
+        let found = vec![f(0, 0); 6];
+        assert!(streak_kills(&ve, &found).is_empty());
+    }
+}
+
+/// For a Rewind copy of a game Powder supports: run Powder's own analyser (with its trained
+/// model) on the video and save what it found as teacher labels for Model Creation.
+fn teacher_labels(gid: &str, video: &str) -> Option<PathBuf> {
+    let dir = super::community::games_dir().join(gid);
+    let t: Value = serde_json::from_slice(&std::fs::read(dir.join("teacher.json")).ok()?).ok()?;
+    let official = t["official"].as_str()?.to_string();
+    push(&format!("Powder's {official} model is analysing the video to teach the Rewind model..."));
+    let input = json!({"input": {"path": video, "isLive": false}, "video": {"gameCode": official, "debugAI": false}});
+    match super::analyzer::analyze(&super::ctx().host, None, input) {
+        Ok(r) => {
+            let labels: Vec<Value> = r["videoEvents"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|e| Some(json!({"name": e["eventName"].as_str()?, "time": e["startTimeMs"].as_f64()? / 1000.0})))
+                .collect();
+            push(&format!("Powder's model found {} event(s) in this video", labels.len()));
+            let p = super::community::games_dir().join("_work").join(gid).join("teacher-labels.json");
+            let _ = std::fs::create_dir_all(p.parent()?);
+            std::fs::write(&p, serde_json::to_vec(&labels).ok()?).ok()?;
+            Some(p)
+        }
+        Err(e) => {
+            push(&format!("Powder's model couldn't analyse this video ({e:#}); training from the text only"));
+            None
+        }
+    }
+}
+
 /// One highlight in the analysis result's videoEvents (same shape the native analyzer gives).
 pub fn video_event(events_json: &Value, name: &str, time_sec: f64) -> Value {
     let s = events_json["events"].as_array().and_then(|a| a.iter().find(|e| e["name"] == name)).cloned().unwrap_or(json!({}));
@@ -388,7 +600,7 @@ pub fn add_model_events(game: &str, video: &str, start: Option<f64>, end: Option
     let dir = super::community::games_dir().join(game);
     let Some(model) = std::fs::read_dir(&dir).ok().and_then(|r| r.flatten().map(|e| e.path()).find(|p| p.extension().map(|x| x == "rwdmdl").unwrap_or(false) && !p.to_string_lossy().ends_with(".fight.rwdmdl"))) else { return Ok(0) };
     let eng = engine().ok_or_else(|| anyhow::anyhow!("engine missing"))?;
-    let mut c = Command::new(&eng);
+    let mut c = super::rwrec::engine_cmd(&eng);
     c.current_dir(eng.parent().unwrap()).arg("model-detect").arg(video).arg("--model").arg(&model);
     if let Some(s) = start { c.arg("--start").arg(s.to_string()); }
     if let Some(e) = end { c.arg("--end").arg(e.to_string()); }
@@ -426,20 +638,50 @@ pub fn add_fight_starts(game: &str, video: &str, result: &mut Value) -> anyhow::
     }
     let times: Vec<String> = ve.iter().map(|e| format!("{:.2}", e["startTimeMs"].as_f64().unwrap_or(0.0) / 1000.0)).collect();
     let eng = engine().ok_or_else(|| anyhow::anyhow!("engine missing"))?;
-    let mut c = Command::new(&eng);
+    let mut c = super::rwrec::engine_cmd(&eng);
     c.current_dir(eng.parent().unwrap()).arg("fight-starts").arg(video).arg("--id").arg(game).arg("--dir").arg(&dir).arg("--times").arg(times.join(","));
     if let Some(f) = crate::media::ffmpeg() { c.arg("--ffmpeg").arg(f); }
     crate::gpu::HiddenExt::creation_flags_hidden(&mut c);
     let out = c.stderr(Stdio::null()).output()?;
     let found: Vec<Value> = serde_json::from_slice(&out.stdout)?;
     let mut n = 0;
-    for (e, f) in ve.iter_mut().zip(found) {
+    for (e, f) in ve.iter_mut().zip(found.iter()) {
         if let Some(s) = f["start"].as_f64() {
             e["fightStartMs"] = json!((s * 1000.0).round());
             n += 1;
         }
     }
+    let drop = streak_kills(ve, &found);
+    if !drop.is_empty() {
+        crate::log(&format!("left out {} kill(s) made by a scorestreak (no shots from the player's gun)", drop.len()));
+        let mut i = 0;
+        ve.retain(|_| {
+            let keep = !drop.contains(&i);
+            i += 1;
+            keep
+        });
+    }
     Ok(n)
+}
+
+/// Kills the player's gun didn't make: the ammo counter was readable but didn't go down in the
+/// 4 s before, and other such kills happen within 45 s (a scorestreak, e.g. an attack
+/// helicopter, racks them up while you aren't shooting). A single one is kept: it's usually a
+/// grenade or equipment kill. Games/modes with no readable ammo (hardcore) are left alone.
+fn streak_kills(ve: &[Value], found: &[Value]) -> Vec<usize> {
+    const GUN_KILLS: [&str; 6] = ["kill", "doublekill", "triplekill", "quadrakill", "furykill", "frenzykill"];
+    let cand: Vec<(usize, f64)> = ve
+        .iter()
+        .zip(found)
+        .enumerate()
+        .filter(|(_, (e, f))| {
+            GUN_KILLS.contains(&e["eventName"].as_str().unwrap_or("").to_ascii_lowercase().as_str())
+                && f["ammoReadings"].as_u64().unwrap_or(0) >= 3
+                && f["shots"].as_u64() == Some(0)
+        })
+        .map(|(i, (e, _))| (i, e["startTimeMs"].as_f64().unwrap_or(0.0) / 1000.0))
+        .collect();
+    cand.iter().filter(|(i, t)| cand.iter().any(|(j, u)| j != i && (t - u).abs() <= 45.0)).map(|(i, _)| *i).collect()
 }
 
 /// The engine already analysed the video while testing the game: store that as the video's
@@ -494,5 +736,6 @@ pub fn log_snapshot() -> (Option<String>, Vec<String>) {
 
 pub fn status_json() -> Value {
     let s = status().lock();
-    json!({"running": s.running, "done": s.done, "error": s.error, "gameId": s.game_id, "log": s.log})
+    json!({"running": s.running, "done": s.done, "error": s.error, "gameId": s.game_id, "log": s.log,
+        "train": s.train.as_ref().map(|t| json!({"label": t.0, "pct": (t.1 * 10.0).round() / 10.0}))})
 }

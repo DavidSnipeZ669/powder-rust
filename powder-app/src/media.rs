@@ -22,6 +22,11 @@ pub fn set_ffmpeg(p: Option<PathBuf>) {
 }
 
 pub fn ffmpeg() -> Option<PathBuf> {
+    // the Rewind Recorder's modern ffmpeg (reads HEVC and AV1) once it's downloaded
+    let modern = crate::features::rwrec::ffmpeg();
+    if modern.exists() {
+        return Some(modern);
+    }
     FFMPEG.get().cloned().flatten().or_else(|| {
         let name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
         std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join(name)).find(|f| f.exists()))

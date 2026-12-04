@@ -325,6 +325,7 @@ fn handle(
                 reuse_scan: v["reuseScan"].as_bool().unwrap_or(false),
                 add_to: None,
                 scan_only: false,
+                no_test: false,
             };
             if o.title.trim().is_empty() && o.steam.is_none() {
                 anyhow::bail!("enter the game title (or a Steam store link)");

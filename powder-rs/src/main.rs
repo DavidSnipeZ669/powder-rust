@@ -67,6 +67,9 @@ struct Common {
     /// run models on the CPU instead of DirectML (Windows GPU)
     #[arg(long, global = true)]
     cpu: bool,
+    /// which graphics card to run models on (Windows' adapter number, 0 = the first)
+    #[arg(long = "gpu-device", global = true)]
+    gpu_device: Option<i32>,
 }
 
 #[derive(Subcommand)]
@@ -122,6 +125,13 @@ enum Cmd {
         /// games folder (default: first --games folder or ./games)
         #[arg(long)]
         dir: Option<PathBuf>,
+        /// only save this video's pictures (batches: the model is trained once at the end)
+        #[arg(long)]
+        no_fit: bool,
+        /// teacher labels: JSON [{"name": event, "time": sec}] from Powder's own analyser (its
+        /// trained model), for a Rewind copy of a game Powder supports
+        #[arg(long)]
+        teacher: Option<PathBuf>,
     },
     /// where each event's clip should start: the fight before it (ammo counter / fighting model);
     /// prints JSON [{"t": sec, "start": sec or null}]
@@ -224,6 +234,9 @@ enum Cmd {
         /// only scan the video for text (with --add-to; a later run with --reuse-scan uses it)
         #[arg(long)]
         scan_only: bool,
+        /// skip the test analysis at the end (batches)
+        #[arg(long)]
+        no_test: bool,
     },
     /// Auto mode step 1: read ALL on-screen text in a video and group repeats
     Discover {
@@ -481,6 +494,7 @@ impl Ctx {
     }
     fn init_ort(&self) -> Result<()> {
         let p = paths::onnxruntime(self.c.onnxruntime.as_deref())?;
+        let _ = runtime::GPU_DEVICE.set(self.c.gpu_device);
         runtime::init(&p, !self.c.cpu)
     }
     fn ocr(&self) -> Result<ocr::Ocr> {
@@ -732,7 +746,7 @@ fn run() -> Result<()> {
             let (moved, locked) = rwdmdl::restore_and_lock(&id, &ds)?;
             println!("put {moved} picture(s) back where they were; {locked} picture(s) are now locked as sorted by you (the checks won't move them)");
         }
-        Cmd::ModelTrain { video, id, dir } => {
+        Cmd::ModelTrain { video, id, dir, no_fit, teacher } => {
             ctx.init_ort()?;
             let games_dir = dir
                 .or_else(|| ctx.c.games.first().cloned())
@@ -774,6 +788,27 @@ fn run() -> Result<()> {
                     "saved {p} event picture(s) and {n} \"nothing\" picture(s) to {}",
                     ds.display()
                 );
+                if let Some(t) = &teacher {
+                    let labels: Vec<(String, f64)> = serde_json::from_slice::<serde_json::Value>(&std::fs::read(t)?)?
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|e| Some((e["name"].as_str()?.to_string(), e["time"].as_f64()?)))
+                        .collect();
+                    let (tp, tn) = rwdmdl::extract_from_teacher(&games_dir.join("_work").join(&id), v, &id, &ds, &labels)?;
+                    println!("Powder's model as teacher: {} event(s) -> {tp} event picture(s) and {tn} \"nothing\" picture(s) (kept as they are by the checks)", labels.len());
+                }
+            }
+            if no_fit {
+                // batches: just this video's fight pictures now; checks + training at the end
+                let mut ocr = ocr::Ocr::load(&paths::ocr_models_dir(ctx.c.ocr_models.as_deref())?)?;
+                match fight::train(&ctx.ffmpeg()?, &mut ocr, &games_dir.join("_work").join(&id), &gdir, &id, &ds, video.as_deref(), &[], false) {
+                    Ok(Some(msg)) => println!("{msg}"),
+                    Ok(None) => {}
+                    Err(e) => println!("fight pictures: skipped ({e:#})"),
+                }
+                println!("pictures saved; the model is trained once the batch is finished");
+                return Ok(());
             }
             // the checks run in the order that left the fewest wrong pictures in simulations
             // (5, 2, 4, 1, 3): confident learning, re-read text, position, scan text again, look-alikes
@@ -832,6 +867,7 @@ fn run() -> Result<()> {
                     &ds,
                     video.as_deref(),
                     &ev_times,
+                    true,
                 ) {
                     Ok(Some(msg)) => println!("{msg}"),
                     Ok(None) => {}
@@ -898,7 +934,11 @@ fn run() -> Result<()> {
             let v: Vec<_> = ts
                 .iter()
                 .zip(st)
-                .map(|(t, s)| serde_json::json!({"t": t, "start": s}))
+                .enumerate()
+                .map(|(i, (t, s))| {
+                    let (shots, readings) = fight::LAST_SHOTS.with(|c| c.borrow().get(i).copied().unwrap_or((0, 0)));
+                    serde_json::json!({"t": t, "start": s, "shots": shots, "ammoReadings": readings})
+                })
                 .collect();
             println!("{}", serde_json::to_string(&v)?);
         }
@@ -937,6 +977,7 @@ fn run() -> Result<()> {
             reuse_scan,
             add_to,
             scan_only,
+            no_test,
         } => {
             ctx.init_ort()?;
             let (fps, _) = rate.settings()?;
@@ -975,6 +1016,7 @@ fn run() -> Result<()> {
                 reuse_scan,
                 add_to,
                 scan_only,
+                no_test,
             };
             let r = autogame::add_game(&o, None)?;
             println!("\nadded {} ({}) -> {}", r.title, r.id, r.dir);

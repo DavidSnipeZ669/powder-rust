@@ -320,7 +320,7 @@ fn get_powder_via_steam() {
     });
 }
 
-fn download_quiet(url: &str, to: &Path) -> Result<()> {
+pub(crate) fn download_quiet(url: &str, to: &Path) -> Result<()> {
     let mut r = agent().get(url).set("User-Agent", "Rewind").call()?.into_reader();
     let mut w = std::fs::File::create(to)?;
     std::io::copy(&mut r, &mut w)?;
@@ -731,7 +731,7 @@ fn unpack_engine() -> Result<()> {
     Ok(())
 }
 
-fn agent() -> ureq::Agent {
+pub(crate) fn agent() -> ureq::Agent {
     #[cfg(windows)]
     {
         if let Ok(tls) = native_tls::TlsConnector::new() {

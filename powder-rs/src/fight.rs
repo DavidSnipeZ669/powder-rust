@@ -30,7 +30,24 @@ pub struct FightCfg {
     pub ammo: Option<[f32; 4]>,
     /// HUD areas blacked out for the picture model
     pub mask: Vec<[f32; 4]>,
+    /// how the ammo counter was found (older versions picked the match timer: found again)
+    #[serde(default)]
+    pub v: u32,
+    /// the ammo area was set by hand (or is a known layout): never searched for
+    #[serde(default)]
+    pub manual: bool,
 }
+
+/// Ammo counters measured from screenshots (l, t, r, b of the screen): the magazine number,
+/// with its dim leading zeros, left of the reserve count.
+pub fn known_ammo(id: &str) -> Option<[f32; 4]> {
+    match id.to_ascii_uppercase().as_str() {
+        // CoD MW4 (2560x1440 screenshots: x 1870-1988, y 1195-1265)
+        "CDMW4" => Some([0.730, 0.830, 0.777, 0.879]),
+        _ => None,
+    }
+}
+pub const CFG_V: u32 = 2;
 
 pub fn cfg_path(game_dir: &Path) -> PathBuf {
     game_dir.join("fight.json")
@@ -68,18 +85,23 @@ pub fn find_ammo(scans: &[Discovery]) -> Option<[f32; 4]> {
     let mut best: Option<(usize, [f32; 4])> = None;
     for (_, mut v) in cells {
         v.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
-        let (mut down, mut up) = (0usize, 0usize);
+        let (mut down, mut up, mut pairs) = (0usize, 0usize, 0usize);
         for w in v.windows(2) {
-            if w[0].0 != w[1].0 || w[1].1 - w[0].1 > 1.6 {
+            // scans of videos added later read the whole screen only every few seconds, so
+            // readings up to 6 s apart count (the ammo usually changes in between)
+            if w[0].0 != w[1].0 || w[1].1 - w[0].1 > 6.0 {
                 continue;
             }
+            pairs += 1;
             if w[1].2 < w[0].2 && w[0].2 - w[1].2 <= 10 {
                 down += 1;
             } else if w[1].2 > w[0].2 {
                 up += 1;
             }
         }
-        if down < 8 || up * 2 > down {
+        // a clock (match timer) goes down nearly every reading; ammo only while shooting, and
+        // goes back up when reloading
+        if down < 8 || up < 2 || up * 2 > down || down * 100 > pairs * 45 {
             continue;
         }
         if best.as_ref().map(|b| down > b.0).unwrap_or(true) {
@@ -155,7 +177,7 @@ pub fn game_crops(game_dir: &Path) -> Vec<[f32; 4]> {
         .collect()
 }
 
-fn ammo_spec(r: [f32; 4]) -> crate::lua_engine::CropSpec {
+pub fn ammo_spec(r: [f32; 4]) -> crate::lua_engine::CropSpec {
     crate::lua_engine::CropSpec {
         name: "Ammo".into(),
         coords: r,
@@ -297,16 +319,42 @@ pub fn train(
     ds: &Path,
     video: Option<&Path>,
     event_times: &[f64],
+    fit: bool,
 ) -> Result<Option<String>> {
     let scans = crate::discover::load_all(work);
     let mut cfg = load_cfg(game_dir);
-    if cfg.ammo.is_none() {
+    let known = known_ammo(id).filter(|_| !cfg.manual).or(if cfg.manual { cfg.ammo } else { None });
+    if let Some(r) = known {
+        if cfg.ammo != Some(r) || !cfg.manual {
+            // labels came from another (searched-for) area: start the fight pictures over
+            eprintln!("[fight] using the ammo counter's set position; earlier fight labels are redone");
+            let _ = std::fs::remove_file(model_path(game_dir, id));
+            if let Ok(rd) = std::fs::read_dir(ds) {
+                for f in rd.flatten() {
+                    if f.file_name().to_string_lossy().starts_with(".features-fight") {
+                        let _ = std::fs::remove_file(f.path());
+                    }
+                }
+            }
+        }
+        cfg.ammo = Some(r);
+        cfg.manual = true;
+        cfg.v = CFG_V;
+    } else if cfg.ammo.is_none() || cfg.v != CFG_V {
+        if cfg.v != CFG_V {
+            // trained from the wrong counter
+            let _ = std::fs::remove_file(model_path(game_dir, id));
+        }
         cfg.ammo = find_ammo(&scans);
+        cfg.v = CFG_V;
     }
+    eprintln!("[fight] ammo counter: {}", match cfg.ammo { Some(r) => format!("{} {:.2},{:.2} - {:.2},{:.2} of the screen", if cfg.manual { "set at" } else { "found at" }, r[0], r[1], r[2], r[3]), None => "not found".into() });
     cfg.mask = hud_mask(&scans, &game_crops(game_dir), cfg.ammo);
     std::fs::write(cfg_path(game_dir), serde_json::to_vec_pretty(&cfg)?)?;
     let mut ex = Extractor::best();
-    let cache_path = ds.join(format!(".features-fight-{}.bin", ex.kind));
+    // v2: pictures labelled by the earlier (wrong, timer-based) counter are not reused
+    let _ = std::fs::remove_file(ds.join(format!(".features-fight-{}.bin", ex.kind)));
+    let cache_path = ds.join(format!(".features-fight{CFG_V}-{}.bin", ex.kind));
     let mut cache = crate::rwdmdl::load_cache_pub(&cache_path);
     if let (Some(v), Some(_)) = (video, cfg.ammo) {
         let stem = v.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
@@ -338,14 +386,29 @@ pub fn train(
             let step = (calm.len() / (fights.len() * 2).max(1)).max(1);
             let calm: Vec<_> = calm.into_iter().step_by(step).collect();
             eprintln!("[fight] {} fight(s): {} fighting and {} calm picture(s) from this video", ivs.len(), fights.len(), calm.len());
+            // also kept as pictures, to check by eye: datasets/<ID>/fight-pictures/{fighting,calm}
+            let pics_dir = ds.join("fight-pictures");
             for (label, set) in [("fight", fights), ("calm", calm)] {
+                let dir = pics_dir.join(if label == "fight" { "fighting" } else { "calm" });
+                let _ = std::fs::create_dir_all(&dir);
+                if let Ok(rd) = std::fs::read_dir(&dir) {
+                    for f in rd.flatten() {
+                        if f.file_name().to_string_lossy().starts_with(&format!("{stem}_")) {
+                            let _ = std::fs::remove_file(f.path());
+                        }
+                    }
+                }
                 for (t, img) in set {
                     cache.insert(format!("{stem}|{t:.1}|{label}"), ex.features(img)?);
+                    let _ = img.save(dir.join(format!("{stem}_{:07.1}.jpg", t)));
                 }
             }
         }
     }
     crate::rwdmdl::save_cache_pub(&cache_path, &cache)?;
+    if !fit {
+        return Ok(None);
+    }
     let mut xs = Vec::new();
     let mut ys = Vec::new();
     for (k, v) in &cache {
@@ -377,6 +440,11 @@ pub fn starts(
     max_before: f64,
 ) -> Result<Vec<Option<f64>>> {
     let cfg = load_cfg(game_dir);
+    LAST_SHOTS.with(|c| c.borrow_mut().clear());
+    if cfg.v != CFG_V {
+        // made by the first version (it could mistake the match timer for the ammo counter)
+        return Ok(vec![None; times.len()]);
+    }
     let model = Model::load(&model_path(game_dir, id)).ok();
     if cfg.ammo.is_none() && model.is_none() {
         return Ok(vec![None; times.len()]);
@@ -388,7 +456,21 @@ pub fn starts(
     let ocr = if cfg.ammo.is_some() { ocr } else { None };
     let samples = sample(ffmpeg, video, &windows(times, max_before), &cfg, ocr, model.as_ref().zip(ex.as_mut()), |_, _, _, _| {})?;
     let ivs = intervals(&samples);
+    LAST_SHOTS.with(|c| *c.borrow_mut() = times.iter().map(|&t| shots_before(&samples, t)).collect());
     Ok(times.iter().map(|&t| start_for(t, &ivs, max_before)).collect())
+}
+
+thread_local! {
+    /// shots_before() for each time of the last starts() call (for the fight-starts command)
+    pub static LAST_SHOTS: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// (shots, ammo readings) in the 4 s before `t`: a kill with readable ammo and no shots wasn't
+/// made with the player's gun (a scorestreak, or a grenade/equipment).
+pub fn shots_before(samples: &[Sample], t: f64) -> (usize, usize) {
+    let w: Vec<(f64, u32)> = samples.iter().filter(|s| s.t >= t - 4.0 && s.t <= t + 0.5).filter_map(|s| s.ammo.map(|a| (s.t, a))).collect();
+    let shots = w.windows(2).filter(|p| p[1].1 < p[0].1 && p[0].1 - p[1].1 <= 15).count();
+    (shots, w.len())
 }
 
 #[cfg(test)]
@@ -397,6 +479,35 @@ mod tests {
     fn s(t: f64, a: u32) -> Sample {
         Sample { t, ammo: Some(a), fight: None }
     }
+    #[test]
+    fn shots_are_counted() {
+        let v = vec![s(0.0, 30), s(1.0, 28), s(2.0, 25), s(3.0, 25), s(5.0, 40)];
+        assert_eq!(shots_before(&v, 3.0), (2, 4));
+        // a reload isn't a shot, and nothing readable means no verdict
+        assert_eq!(shots_before(&v, 6.0).0, 0);
+        assert_eq!(shots_before(&[], 6.0), (0, 0));
+    }
+    #[test]
+    fn timer_is_not_ammo() {
+        use crate::discover::{Detection, Discovery};
+        let mut d = Discovery::default();
+        let mut dets = Vec::new();
+        let mut ammo = 30u32;
+        for f in 0..600usize {
+            d.frame_times.push(f as f64 * 0.5);
+            // timer seconds: down every second
+            let secs = 59 - ((f / 2) % 60) as u32;
+            dets.push(Detection { frame: f, bbox: [0.02, 0.26, 0.06, 0.29], text: format!("{secs:02}") });
+            // ammo: bursts of shots, reloads
+            if f % 40 < 6 { ammo = ammo.saturating_sub(1); }
+            if f % 40 == 30 { ammo = 30; }
+            dets.push(Detection { frame: f, bbox: [0.73, 0.83, 0.77, 0.87], text: format!("{ammo:03} 090") });
+        }
+        d.detections = dets;
+        let r = find_ammo(&[d]).expect("ammo");
+        assert!(r[0] > 0.6 && r[1] > 0.7, "{r:?}");
+    }
+
     #[test]
     fn reloads_keep_the_fight() {
         // shots 10..12 s, reload at 14.5 s, shots again 15..16 s, kill at 16.2 s

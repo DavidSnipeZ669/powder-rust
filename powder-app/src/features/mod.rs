@@ -15,6 +15,8 @@ pub mod montage;
 pub mod music;
 pub mod projects;
 pub mod recorder;
+pub mod rwrec;
+pub mod rwaudio;
 pub mod games;
 pub mod settings;
 pub mod sounds;

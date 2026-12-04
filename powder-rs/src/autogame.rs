@@ -787,6 +787,8 @@ pub struct AddGameOptions {
     /// only scan the video (saved for a later run with reuse_scan); used to scan several videos
     /// at once while they're combined and trained one by one
     pub scan_only: bool,
+    /// skip the test analysis (batches: only the last video needs it)
+    pub no_test: bool,
 }
 
 pub fn add_game(
@@ -921,6 +923,15 @@ pub fn add_game(
         }
         None => Vec::new(),
     };
+    // the ammo counter (found by Model Creation) is read on every frame too, so fights can be
+    // labelled from videos added later
+    let mut areas = areas;
+    if o.add_to.is_some() {
+        let fc = crate::fight::load_cfg(&o.games_dir.join(&id));
+        if let (Some(r), true) = (fc.ammo, fc.v == crate::fight::CFG_V) {
+            areas.push(crate::fight::ammo_spec(r));
+        }
+    }
     if !areas.is_empty() {
         say(&format!("reading the game's {} known event area(s) on most frames (the whole screen every 10th frame)", areas.len()));
     }
@@ -1016,6 +1027,17 @@ pub fn add_game(
     }
     std::fs::write(&meta_p, serde_json::to_string_pretty(&meta)?)?;
 
+    if o.no_test {
+        say("skipping the test analysis (batch)");
+        let _ = std::fs::remove_file(o.work_dir.join(&id).join("test.events.json"));
+        if let Some(p) = &o.install_powder {
+            let game = crate::game::GamePack::load(&dir)?;
+            let pd = crate::patcher::powder_dir(Some(p.clone()))?;
+            crate::patcher::install(&game, &pd, &o.lua_libs)?;
+            rep.installed_into_powder = Some(pd.display().to_string());
+        }
+        return Ok(rep);
+    }
     // test run with the analysis rate the user picked (default: the script's own rate)
     say("test-running the new game on your video");
     let game = crate::game::GamePack::load(&dir)?;

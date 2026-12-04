@@ -9,6 +9,8 @@ use std::sync::OnceLock;
 
 static ENV: OnceLock<Environment> = OnceLock::new();
 static USE_GPU: OnceLock<bool> = OnceLock::new();
+/// which graphics card DirectML uses (Windows' adapter number; None = the default one)
+pub static GPU_DEVICE: OnceLock<Option<i32>> = OnceLock::new();
 static THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Intra-op threads per session (0 = auto).
@@ -35,7 +37,9 @@ pub fn init(dylib: &Path, gpu: bool) -> Result<()> {
 }
 
 pub fn session(model: &Path) -> Result<Session> {
-    let env = ENV.get().ok_or_else(|| anyhow!("onnxruntime not initialised"))?;
+    let env = ENV
+        .get()
+        .ok_or_else(|| anyhow!("onnxruntime not initialised"))?;
     let mut b = Session::builder(env)
         .map_err(|e| anyhow!("{e}"))?
         .with_optimization_level(GraphOptimizationLevel::Level3)
@@ -43,13 +47,20 @@ pub fn session(model: &Path) -> Result<Session> {
     #[cfg(windows)]
     if *USE_GPU.get().unwrap_or(&false) {
         b = b
-            .with_execution_providers([ort::ep::DirectML::default().build()])
+            .with_execution_providers([match GPU_DEVICE.get().copied().flatten() {
+                Some(d) => ort::ep::DirectML::default().with_device_id(d).build(),
+                None => ort::ep::DirectML::default().build(),
+            }])
             .map_err(|e| anyhow!("{e}"))?;
     }
     let mut threads = THREADS.load(std::sync::atomic::Ordering::Relaxed);
     if threads == 0 {
-        threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8);
+        threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(8);
     }
     b = b.with_intra_threads(threads).map_err(|e| anyhow!("{e}"))?;
-    b.commit_from_file(model).map_err(|e| anyhow!("loading model {}: {e}", model.display()))
+    b.commit_from_file(model)
+        .map_err(|e| anyhow!("loading model {}: {e}", model.display()))
 }

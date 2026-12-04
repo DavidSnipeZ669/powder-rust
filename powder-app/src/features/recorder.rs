@@ -42,6 +42,9 @@ pub fn start() -> Result<()> {
     }
     let folder = s["recorderFolder"].as_str().context("Missing required settings")?.to_string();
     std::fs::create_dir_all(&folder)?;
+    if super::rwrec::chosen() == "rewind" {
+        return start_rewind(&s, &folder);
+    }
     let mut args = vec![
         "--displayIndex".to_string(), s["recorderScreenDevice"].as_i64().unwrap_or(0).to_string(),
         "--recordingSizeHeight".into(), s["recorderSizeHeight"].as_i64().unwrap_or(-1).to_string(),
@@ -134,7 +137,64 @@ fn finished() {
     crate::gpu::block_sleep("recording", false);
 }
 
+/// The Rewind Recorder (BETA): same states, bookmarks, live highlights and project as Powder's
+/// recorder. In replay-buffer mode the record button starts/stops the buffer and the bookmark
+/// hotkey saves the last seconds as a clip.
+fn start_rewind(s: &Value, folder: &str) -> Result<()> {
+    if super::rwrec::is_running() {
+        return Ok(());
+    }
+    host().set(B, "status", json!("IS_RECORDING"));
+    let live = host().get(B, "liveAnalysisGameCode").and_then(|v| v.as_str().map(String::from));
+    let r = super::rwrec::start(s, std::path::Path::new(folder), live, |end| {
+        if let Some(e) = &end.error {
+            crate::log(&format!("rewind recorder: {e}"));
+            host().stream("toast", "push", json!({"type": "error", "message": e}));
+        } else if let Some(path) = &end.path {
+            let bookmarks: Vec<Value> = end
+                .bookmarks
+                .iter()
+                .map(|t| json!({"eventName": "bookmark", "startTimeMs": t, "suggestedStartContextMs": (t - 10000.0).max(0.0), "suggestedEndContextMs": t + 2000.0, "score": 10}))
+                .collect();
+            let mut d = json!({"path": path.display().to_string(), "bookmarkEvents": bookmarks});
+            match &end.live {
+                Some((_, evs)) => d["analysisResult"] = json!({"videoEvents": evs, "audioEvents": []}),
+                None => d["noLive"] = json!(true),
+            }
+            if let Err(e) = on_saved(&d) {
+                crate::log(&format!("recording save: {e:#}"));
+            }
+        }
+        REWIND_STOPPING.store(false, std::sync::atomic::Ordering::SeqCst);
+        host().set(B, "startDate", Value::Null);
+        host().set(B, "status", json!("IS_READY"));
+        crate::gpu::block_sleep("recording", false);
+    });
+    if let Err(e) = r {
+        host().set(B, "status", json!("IS_READY"));
+        host().stream("toast", "push", json!({"type": "error", "message": format!("Rewind Recorder couldn't start: {e:#}. You can switch back to Powder Recorder in the sidebar under Recorder.")}));
+        return Err(e);
+    }
+    host().set(B, "startDate", json!(now_ms()));
+    crate::gpu::block_sleep("recording", true);
+    Ok(())
+}
+
+static REWIND_STOPPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub fn stop(_from: &str) -> Result<()> {
+    if super::rwrec::is_running() {
+        if let Some(start) = host().get(B, "startDate").and_then(|v| v.as_u64()) {
+            if now_ms() - start < 1000 {
+                return Ok(());
+            }
+        }
+        if !REWIND_STOPPING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            host().set(B, "status", json!("IS_SAVING"));
+            super::rwrec::stop();
+        }
+        return Ok(());
+    }
     let p = proc_slot().lock().clone();
     let Some(p) = p else { return Ok(()) };
     if let Some(start) = host().get(B, "startDate").and_then(|v| v.as_u64()) {
@@ -151,6 +211,26 @@ pub fn stop(_from: &str) -> Result<()> {
 }
 
 pub fn bookmark() {
+    if super::rwrec::is_running() {
+        if host().get(B, "status") == Some(json!("IS_RECORDING")) {
+            super::sounds::play("notification");
+            if super::rwrec::is_replay() {
+                super::rwrec::save_replay(|r| match r {
+                    Ok(p) => {
+                        if let Err(e) = on_saved(&json!({"path": p.display().to_string(), "bookmarkEvents": [], "noLive": true})) {
+                            crate::log(&format!("replay save: {e:#}"));
+                        }
+                    }
+                    Err(e) => {
+                        host().stream("toast", "push", json!({"type": "error", "message": format!("Couldn't save the replay: {e:#}")}));
+                    }
+                });
+            } else {
+                super::rwrec::bookmark();
+            }
+        }
+        return;
+    }
     let p = proc_slot().lock().clone();
     if let Some(p) = p {
         if host().get(B, "status") == Some(json!("IS_RECORDING")) {
@@ -165,7 +245,7 @@ fn on_saved(d: &Value) -> Result<()> {
     let vm = crate::media::metadata(std::path::Path::new(&path)).with_context(|| format!("Not able to read video metadata (width, height, framerate). path={path}"))?;
     let bookmarks = d["bookmarkEvents"].clone().as_array().cloned().unwrap_or_default();
     let mut optional = json!({"bookmarkEvents": bookmarks});
-    let live = host().get(B, "liveAnalysisGameCode").filter(|v| v.is_string());
+    let live = host().get(B, "liveAnalysisGameCode").filter(|v| v.is_string()).filter(|_| d["noLive"] != true);
     let mut filters: Vec<Value> = vec![];
     if let Some(g) = &live {
         let g = g.as_str().unwrap_or("");

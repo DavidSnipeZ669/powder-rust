@@ -14,7 +14,6 @@ use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 pub const REPO: &str = "DavidSnipeZ669/powder-rust";
 const BRANCH: &str = "main";
@@ -158,7 +157,7 @@ fn urlencode(s: &str) -> String {
 fn install(id: &str) -> Result<()> {
     let eng = super::customgame::engine().context("the game engine is missing")?;
     let root = super::ctx().dist.root.clone();
-    let mut c = Command::new(&eng);
+    let mut c = super::rwrec::engine_cmd(&eng);
     c.current_dir(eng.parent().unwrap()).args(["powder", "install", id, "--powder"]).arg(&root);
     crate::gpu::HiddenExt::creation_flags_hidden(&mut c);
     let out = c.output()?;

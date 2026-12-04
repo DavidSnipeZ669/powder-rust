@@ -480,7 +480,7 @@ pub fn train_opts(id: &str, ds: &Path, checks: &[u8], fit_model: bool) -> Result
         if !p.is_dir() {
             continue;
         }
-        let ev = name.strip_prefix(&prefix).unwrap_or(&name).to_string();
+        let Some(ev) = name.strip_prefix(&prefix).map(String::from) else { continue };
         if ev == "review" {
             continue; // pictures the second check couldn't confirm
         }
@@ -1173,6 +1173,63 @@ pub fn extract_from_scan(
     Ok((pos, neg))
 }
 
+/// Teacher pictures: Powder's own analyser (with its trained model) said these events happened
+/// at these times. The scan's frames from just before to a second after each event are saved as
+/// that event, and calm frames far from every event as "nothing", so the Rewind model learns what
+/// Powder's model knew and then keeps learning from more videos. They're locked (like pictures
+/// sorted by hand) so the text checks don't undo what the teacher saw.
+pub fn extract_from_teacher(work: &Path, video: &Path, id: &str, ds: &Path, labels: &[(String, f64)]) -> Result<(usize, usize)> {
+    let scans = crate::discover::load_all(work);
+    let name = |p: &str| p.rsplit(['/', '\\']).next().unwrap_or(p).to_lowercase();
+    let want = name(&video.to_string_lossy());
+    let Some(d) = scans.iter().find(|d| name(&d.video) == want) else {
+        bail!("this video hasn't been scanned for the game yet");
+    };
+    let stem: String = video
+        .file_stem()
+        .map(|s| s.to_string_lossy().chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect())
+        .unwrap_or_default();
+    let frames = Path::new(&d.frames_dir);
+    let mut lock = trusted(ds);
+    let (mut pos, mut neg, mut quiet) = (0usize, 0usize, 0usize);
+    for (f, &ft) in d.frame_times.iter().enumerate() {
+        let hit = labels.iter().filter(|(_, t)| ft >= t - 0.25 && ft <= t + 1.0).min_by(|a, b| (a.1 - ft).abs().total_cmp(&(b.1 - ft).abs()));
+        let lab = match hit {
+            Some((n, _)) => n.to_lowercase(),
+            None if labels.iter().all(|(_, t)| (t - ft).abs() >= 4.0) => {
+                quiet += 1;
+                if quiet % 4 != 0 {
+                    continue;
+                }
+                "nothing".to_string()
+            }
+            None => continue,
+        };
+        let file = format!("{stem}_{f:06}.jpg");
+        let src = frames.join(format!("frame_{f:06}.jpg"));
+        if !src.exists() {
+            continue;
+        }
+        // the teacher's label wins over the text's for this frame
+        if let Ok(rd) = std::fs::read_dir(ds) {
+            for e in rd.flatten().filter(|e| e.path().is_dir()) {
+                let _ = std::fs::remove_file(e.path().join(&file));
+            }
+        }
+        let dir = ds.join(format!("{id}_{lab}"));
+        std::fs::create_dir_all(&dir)?;
+        std::fs::copy(&src, dir.join(&file))?;
+        lock.insert(file);
+        if lab == "nothing" {
+            neg += 1
+        } else {
+            pos += 1
+        }
+    }
+    std::fs::write(ds.join(".trusted.json"), serde_json::to_vec(&lock)?)?;
+    Ok((pos, neg))
+}
+
 /// event name + phrase (as words) for every detector in the game's settings
 fn detector_phrases(game_dir: &Path) -> Result<Vec<(String, Vec<String>)>> {
     let lua = std::fs::read_to_string(game_dir.join("game_postprocess.lua"))?;
@@ -1247,7 +1304,7 @@ pub fn verify(
         .filter(|e| e.path().is_dir())
     {
         let name = e.file_name().to_string_lossy().to_string();
-        let cls = name.strip_prefix(&prefix).unwrap_or(&name).to_string();
+        let Some(cls) = name.strip_prefix(&prefix).map(String::from) else { continue };
         if cls == "review" {
             continue;
         }
@@ -1872,7 +1929,7 @@ pub fn rescan_sort(id: &str, ds: &Path) -> Result<usize> {
         .filter(|e| e.path().is_dir())
     {
         let name = e.file_name().to_string_lossy().to_string();
-        let cls = name.strip_prefix(&prefix).unwrap_or(&name).to_string();
+        let Some(cls) = name.strip_prefix(&prefix).map(String::from) else { continue };
         if cls == "review" {
             continue;
         }

@@ -27,6 +27,7 @@
   .pwrs-btn.primary{background:#8b5cf6;color:#fff;padding:13px 26px;font-size:15px}
   .pwrs-btn:disabled{opacity:.5;cursor:default}
   .pwrs-actions{display:flex;justify-content:flex-end;gap:10px;margin-top:16px}
+  .pwrs-train{margin-top:10px;font-size:13px;display:none}.pwrs-train .bar{height:8px;border-radius:4px;background:#333;overflow:hidden;margin-top:4px}.pwrs-train .bar i{display:block;height:100%;width:0;background:#4c8dff;transition:width .5s}
   .pwrs-log{background:#111;color:#cfcfcf;border-radius:14px;padding:10px 12px;font:12px/1.45 ui-monospace,Consolas,monospace;height:170px;overflow:auto;white-space:pre-wrap;margin-top:10px;display:none}
   .pwrs-status{font-size:14px;margin-top:10px;font-weight:600}
   .pwrs-link{display:block;width:max-content;margin:8px 0 0 4px;font-size:13px;color:#7c3aed;cursor:pointer;text-decoration:underline}
@@ -85,6 +86,7 @@
         <label style="display:block;margin-top:8px;font-size:13px">Several videos: <select id="pwrs-par" style="border:1px solid #8884;border-radius:8px;padding:4px 6px;font:inherit;font-size:13px;background:transparent;color:inherit">
           <option value="">one at a time (lighter on your PC)</option><option value="1">scan two at once, then combine and train one by one (faster, heavier)</option></select></label></div>
       <div class="pwrs-status" id="pwrs-status"></div>
+      <div class="pwrs-train" id="pwrs-train"><span id="pwrs-train-t"></span><div class="bar"><i id="pwrs-train-b"></i></div></div>
       <div class="pwrs-log" id="pwrs-log"></div>
       <div class="pwrs-after" id="pwrs-after" style="display:none;margin-top:12px;gap:10px;flex-wrap:wrap"></div>
       <a class="pwrs-link" id="pwrs-editlink" style="margin-top:12px">Edit the events of a game you already added…</a>
@@ -98,20 +100,43 @@
     document.body.appendChild(o)
     let files = []
     const $ = (id) => o.querySelector('#' + id)
-    get('/__pw/x/edit-list').then((games) => {
+    get('/__pw/x/edit-list').then(async (games) => {
       for (const g of games) { const op = document.createElement('option'); op.value = g.id; op.textContent = (model ? 'Train the "' + g.name + '" model with more videos' : 'Improve "' + g.name + '" with more videos'); $('pwrs-mode').appendChild(op) }
+      if (!model) return
+      // games Rewind already supports (Powder's own): a trainable copy made from the official events,
+      // with a Rewind model on top (for buggy, modded or outdated games, or more accuracy)
+      const mine = new Set(games.map((g) => g.id))
+      const names = new Set(games.map((g) => (g.name || '').toLowerCase()))
+      const official = ((await get('/__pw/x/template-games')) || []).filter((g) => !mine.has(g.powderGameId) && !names.has((g.name + ' (Rewind)').toLowerCase()))
+      if (!official.length) return
+      const grp = document.createElement('optgroup'); grp.label = 'Games Rewind already supports'
+      for (const g of official) { const op = document.createElement('option'); op.value = 'tpl:' + g.powderGameId; op.dataset.name = g.name; op.textContent = 'Train a Rewind model for "' + g.name + '"'; grp.appendChild(op) }
+      $('pwrs-mode').appendChild(grp)
     })
     let template = ''
     $('pwrs-tplpick').onclick = async () => {
       const g = await pickGame('Use events from…')
       if (g) { template = g.id; $('pwrs-tplname').textContent = g.name } else { template = ''; $('pwrs-tplname').textContent = 'None: find the events from the video' }
     }
-    $('pwrs-mode').onchange = () => { const add = !!$('pwrs-mode').value; $('pwrs-titlebox').style.display = add ? 'none' : ''; $('pwrs-tplbox').style.display = add ? 'none' : ''; $('pwrs-modehint').style.display = add ? '' : 'none'; if ($('pwrs-recheck')) $('pwrs-recheck').style.display = add ? '' : 'none'; if ($('pwrs-restore')) $('pwrs-restore').style.display = add ? '' : 'none' }
+    $('pwrs-mode').onchange = () => {
+      const official = $('pwrs-mode').value.startsWith('tpl:')
+      const hint = $('pwrs-modehint')
+      if (hint.dataset.text === undefined) hint.dataset.text = hint.innerHTML
+      if (official) hint.textContent = 'Makes "' + $('pwrs-mode').selectedOptions[0].dataset.name + ' (Rewind)": a copy of the official game with the same events, plus a Rewind model trained on your videos. Powder\'s own model for this game analyses each video first and teaches the new one what it knows; after that it keeps learning from every video you add. Pick it when analysing to use the model (the official game stays as it is). Next time, choose it above to train it with more videos.'
+      else hint.innerHTML = hint.dataset.text
+      const add = !!$('pwrs-mode').value; $('pwrs-titlebox').style.display = add ? 'none' : ''; $('pwrs-tplbox').style.display = add ? 'none' : ''; $('pwrs-modehint').style.display = add ? '' : 'none'; if ($('pwrs-recheck')) $('pwrs-recheck').style.display = add ? '' : 'none'; if ($('pwrs-restore')) $('pwrs-restore').style.display = add ? '' : 'none' }
     if (model) $('pwrs-restore').onclick = async () => {
       const id = $('pwrs-mode').value
       if (!id) return
       const r = await post('/__pw/x/model-restore', { id })
       $('pwrs-status').textContent = r.ok ? r.message + '. Click "Re-check... and retrain" to train with them.' : 'Could not undo: ' + r.error
+    }
+    // the final training's counter: "Training 37% - Step 2 of 4: reading pictures 1200 of 3400"
+    const showTrain = (t) => {
+      $('pwrs-train').style.display = t ? 'block' : 'none'
+      if (!t) return
+      $('pwrs-train-t').textContent = `Training ${Math.floor(t.pct)}% - ${t.label}`
+      $('pwrs-train-b').style.width = t.pct + '%'
     }
     if (model) $('pwrs-recheck').onclick = async () => {
       const id = $('pwrs-mode').value
@@ -121,7 +146,7 @@
       await post('/__pw/x/model-retrain', { id })
       const tick = async () => {
         const s = await get('/__pw/x/addgame')
-        $('pwrs-log').textContent = s.log.join('\n'); $('pwrs-log').scrollTop = 1e9
+        $('pwrs-log').textContent = s.log.join('\n'); $('pwrs-log').scrollTop = 1e9; showTrain(s.train)
         if (s.running) return setTimeout(tick, 800)
         $('pwrs-apply').disabled = false
         $('pwrs-status').textContent = s.error ? 'Could not retrain: ' + s.error : 'Done. Wrong pictures were moved to the right event; unclear ones are in the _review folder (not used).'
@@ -146,8 +171,10 @@
       $('pwrs-file').title = files.join('\n')
     }
     $('pwrs-apply').onclick = async () => {
-      const title = $('pwrs-title').value.trim()
-      const addTo = $('pwrs-mode').value
+      let title = $('pwrs-title').value.trim()
+      let addTo = $('pwrs-mode').value
+      let tpl = template
+      if (addTo.startsWith('tpl:')) { tpl = addTo.slice(4); title = $('pwrs-mode').selectedOptions[0].dataset.name + ' (Rewind)'; addTo = '' }
       if (!title && !addTo) { $('pwrs-status').textContent = 'Enter the game title or its Steam link.'; return }
       const links = $('pwrs-url').value.split(/\s+/).map((x) => x.trim()).filter((x) => /^https?:\/\//.test(x))
       const videos = files.concat(links)
@@ -155,10 +182,10 @@
       $('pwrs-apply').disabled = true; $('pwrs-pick').disabled = true
       $('pwrs-log').style.display = 'block'
       $('pwrs-status').textContent = videos.length > 1 ? `Working on ${videos.length} videos, one after another... this takes a while.` : 'Working... this takes a few minutes for a long video.'
-      await post('/__pw/x/addgame', { title, videos, addTo, model: !!model, template: addTo ? '' : template, parallel: $('pwrs-par').value === '1' })
+      await post('/__pw/x/addgame', { title, videos, addTo, model: !!model, template: addTo ? '' : tpl, parallel: $('pwrs-par').value === '1' })
       const tick = async () => {
         const s = await get('/__pw/x/addgame')
-        $('pwrs-log').textContent = s.log.join('\n'); $('pwrs-log').scrollTop = 1e9
+        $('pwrs-log').textContent = s.log.join('\n'); $('pwrs-log').scrollTop = 1e9; showTrain(s.train)
         if (s.running) return setTimeout(tick, 800)
         $('pwrs-apply').disabled = false; $('pwrs-pick').disabled = false
         $('pwrs-status').textContent = s.error && !s.gameId ? 'Could not add the game: ' + s.error : (s.error ? 'Done, but ' + s.error : `Done${s.gameId ? ' (' + s.gameId + ')' : ''}. The game is now in the supported games list.`)
@@ -326,6 +353,141 @@
   window.powderRsAddGame = () => open(false)
   window.powderRsModelCreation = () => open(true)
 
+
+  // ---- Recorder settings: Rewind Recorder (BETA) or Powder's recorder ----
+  function openRecorder() {
+    if (document.querySelector('.pwrs-overlay')) return
+    const o = document.createElement('div')
+    o.className = 'pwrs-overlay'
+    const sel = 'style="width:100%;box-sizing:border-box;border:1px solid #8884;border-radius:12px;padding:10px 12px;font:inherit;font-size:14px;background:transparent;color:inherit"'
+    o.innerHTML = `<div class="pwrs-modal">
+      <h2>Recorder</h2>
+      <p class="sub">Choose which recorder the record button and hotkey use. Powder's recorder stays available.</p>
+      <div class="pwrs-field"><label>Recorder</label><select id="r-engine" ${sel}>
+        <option value="powder">Powder Recorder (game, mic and Discord audio, live analysis)</option>
+        <option value="rewind">Rewind Recorder (BETA)</option></select></div>
+      <div id="r-rw">
+        <div class="pwrs-field"><label>Record</label><select id="r-source" ${sel}>
+          <option value="game">The game (the window in front when recording starts)</option>
+          <option value="window">A program's window</option>
+          <option value="screen">The whole screen (screen number from Powder's settings)</option></select></div>
+        <div class="pwrs-field" id="r-winbox"><label>Program</label><select id="r-window" ${sel}></select></div>
+        <div class="pwrs-field"><label>Mode</label><select id="r-mode" ${sel}>
+          <option value="record">Record everything until I stop</option>
+          <option value="replay">Replay buffer: keep the last seconds, save them with the bookmark hotkey</option></select>
+          <label id="r-secbox" style="display:block;margin-top:6px;font-size:13px">Keep the last <input id="r-secs" type="number" min="10" max="1200" style="width:70px"> seconds</label></div>
+        <div class="pwrs-field"><label>Sound</label><p class="sub" style="margin:0 0 6px;font-size:12px">The recorded program's sound (or everything you hear, for the whole screen), your microphone and Discord follow Powder's audio settings. Add other programs' sound here:</p>
+          <select id="r-extra" multiple size="4" ${sel}></select>
+          <label style="display:flex;gap:8px;align-items:center;font-size:13px;margin-top:6px;cursor:pointer"><input type="checkbox" id="r-tracks" style="width:auto;margin:0"> Each sound on its own track too (for editing), plus one mixed track</label></div>
+        <div class="pwrs-field"><label>Format</label><select id="r-codec" ${sel}>
+          <option value="h264">H.264 (works everywhere)</option>
+          <option value="hevc">HEVC / H.265 (smaller files)</option>
+          <option value="av1">AV1 (smallest files, newer graphics cards)</option></select></div>
+        <div class="pwrs-field"><label>Graphics card that records</label><select id="r-gpu" ${sel}></select>
+          <p class="sub" style="margin:6px 0 0;font-size:12px">Recording uses the card's separate video-encoding chip, not the part that runs your game. Picking your processor's built-in graphics keeps even the capture off your main card.</p></div>
+        <div class="pwrs-field"><label>Encoder</label><select id="r-encoder" ${sel}></select></div>
+        <div class="pwrs-field"><label>Quality</label><select id="r-quality" ${sel}>
+          <option value="low">Low (smaller files)</option><option value="medium">Medium</option><option value="high">High</option></select></div>
+        <label style="display:flex;gap:8px;align-items:center;font-size:13px;cursor:pointer"><input type="checkbox" id="r-cursor" style="width:auto;margin:0"> Show the mouse pointer</label>
+        <p class="sub" style="font-size:12px;margin:10px 0 0">Frame rate, size and folder come from Powder's recording settings. The picture goes straight from the graphics card to its encoder (like OBS), so it's light on the game.</p>
+        <a class="pwrs-link" id="r-test" style="margin-top:8px">Test the encoders again</a>
+        <div class="pwrs-field" style="margin-top:14px"><label>Live highlights: test a game</label>
+          <p class="sub" style="margin:0 0 6px;font-size:12px">Highlights are found while you record (turn on live analysis for the game as usual). This test analyses a video whole and the live way and compares them per event. An event goes live at 99%+ correct and 95%+ caught over 50+ examples (tests add up; a worse video switches it off again). Until a game is tested, every event is used.</p>
+          <div class="pwrs-row"><select id="r-lgame" ${sel}></select><button class="pwrs-btn" id="r-lrun">Choose a video and test</button></div>
+          <div id="r-lres" style="font-size:12px;margin-top:6px;white-space:pre-wrap"></div></div>
+      </div>
+      <div class="pwrs-field" style="margin-top:14px"><label>While recording a game, Add Game / Model Creation / training should</label><select id="r-while" ${sel}>
+        <option value="keep">keep going</option><option value="slow">slow down (lowest priority)</option><option value="pause">pause until the recording ends</option></select></div>
+      <div class="pwrs-field"><label>Rewind's analysis and training use</label><select id="r-device" ${sel}>
+        <option value="auto">the graphics card, but the processor while you play or record (recommended)</option>
+        <option value="gpu">the graphics card always (fastest, can upset the game's graphics driver)</option>
+        <option value="cpu">the processor always</option></select></div>
+      <div class="pwrs-field"><label>Graphics card for Rewind's analysis and training</label><select id="r-egpu" ${sel}></select></div>
+      <div class="pwrs-status" id="r-status"></div>
+      <div class="pwrs-actions"><button class="pwrs-btn" id="r-close">Close</button><button class="pwrs-btn primary" id="r-save">Save</button></div>
+    </div>`
+    const ref = document.querySelector('.pwrs-nav') || document.querySelector('button')
+    if (ref) o.style.fontFamily = getComputedStyle(ref).fontFamily
+    document.body.appendChild(o)
+    const $ = (id) => o.querySelector('#' + id)
+    const close = () => { clearTimeout(timer); o.remove() }
+    let info = null, timer = 0
+    const names = { nvenc: 'NVIDIA (NVENC)', amf: 'AMD (AMF)', qsv: 'Intel (Quick Sync)', cpu: 'Processor (slow, last resort)' }
+    const fillEncoders = () => {
+      const ok = (info.encoders && info.encoders[$('r-codec').value]) || []
+      const cur = $('r-encoder').value || info.opts.encoder
+      $('r-encoder').innerHTML = `<option value="auto">Automatic${ok.length ? ' (' + names[ok[0]] + ')' : ''}</option>` +
+        ['nvenc', 'amf', 'qsv'].map((v) => `<option value="${v}" ${ok.includes(v) ? '' : 'disabled'}>${names[v]}${ok.includes(v) || !info.ffmpeg ? '' : ': not on this PC'}</option>`).join('') +
+        '<option value="cpu">' + names.cpu + '</option>'
+      $('r-encoder').value = cur
+      if ($('r-encoder').selectedOptions[0] && $('r-encoder').selectedOptions[0].disabled) $('r-encoder').value = 'auto'
+    }
+    const show = () => {
+      $('r-rw').style.display = $('r-engine').value === 'rewind' ? 'block' : 'none'
+      $('r-winbox').style.display = $('r-source').value === 'window' ? 'block' : 'none'
+      $('r-secbox').style.display = $('r-mode').value === 'replay' ? 'block' : 'none'
+    }
+    const load = async () => {
+      info = await get('/__pw/x/recorder')
+      if (!$('r-engine').dataset.set) {
+        $('r-engine').dataset.set = 1
+        $('r-engine').value = info.engine
+        for (const k of ['source', 'codec', 'quality']) $('r-' + k).value = info.opts[k]
+        $('r-cursor').checked = !!info.opts.cursor
+        $('r-mode').value = info.opts.mode || 'record'
+        $('r-secs').value = info.opts.replaySeconds || 60
+        $('r-tracks').checked = info.opts.tracks !== false
+        $('r-while').value = info.whileRecording || 'keep'
+        $('r-device').value = info.engineDevice || 'auto'
+        const gopts = '<option value="">Automatic</option>' + (info.gpus || []).map((g) => `<option value="${g.index}">${esc(g.name)}</option>`).join('')
+        $('r-gpu').innerHTML = gopts; $('r-egpu').innerHTML = gopts
+        $('r-gpu').value = info.recorderGpu == null ? '' : String(info.recorderGpu)
+        $('r-egpu').value = info.engineGpu == null ? '' : String(info.engineGpu)
+        const extra = info.opts.extraApps || []
+        const exes = Array.from(new Set(info.windows.map((w) => w.exe).concat(extra)))
+        $('r-extra').innerHTML = exes.map((e) => `<option value="${esc(e)}" ${extra.includes(e) ? 'selected' : ''}>${esc(e)}</option>`).join('')
+        $('r-lgame').innerHTML = (info.games || []).map((g) => `<option value="${esc(g.id)}">${esc(g.name)}</option>`).join('')
+        const wins = info.windows.slice()
+        if (info.opts.window && !wins.some((w) => w.exe === info.opts.window)) wins.unshift({ exe: info.opts.window, title: '(not open now)' })
+        $('r-window').innerHTML = wins.map((w) => `<option value="${esc(w.exe)}">${esc(w.exe)}: ${esc(w.title)}</option>`).join('') || '<option value="">No windows found</option>'
+        $('r-window').value = info.opts.window || (wins[0] && wins[0].exe) || ''
+      }
+      fillEncoders(); show()
+      const lt = info.liveTest || {}
+      if (lt.running) { $('r-lres').textContent = lt.message || 'Testing...'; clearTimeout(timer); timer = setTimeout(load, 2000) }
+      else if (lt.error) $('r-lres').textContent = 'Test failed: ' + lt.error
+      else if (lt.result) $('r-lres').textContent = Object.entries(lt.result.events || {}).map(([k, e]) => `${e.ready ? '✓ live' : '✗ not yet'}  ${k}: ${e.full} tested, ${Math.round((e.correct || 0) * 1000) / 10}% correct, ${Math.round((e.caught || 0) * 1000) / 10}% caught${e.full < 50 ? ' (needs 50+)' : ''}`).join('\n') || 'No events in that video.'
+      if (lt.running) return
+      if (info.downloading) { $('r-status').textContent = info.downloading; timer = setTimeout(load, 1500) }
+      else if ($('r-engine').value === 'rewind' && !info.ffmpeg) $('r-status').textContent = 'Saving gets the recorder ready (downloads ffmpeg once, about 200 MB).'
+      else $('r-status').textContent = info.engine === 'rewind' ? 'Recording log: ' + info.log : ''
+    }
+    $('r-engine').onchange = show
+    $('r-source').onchange = show
+    $('r-mode').onchange = show
+    $('r-codec').onchange = fillEncoders
+    $('r-close').onclick = close
+    $('r-lrun').onclick = async () => {
+      const g = $('r-lgame').value
+      if (!g) return
+      const r = await post('/__pw/x/pick-videos')
+      const v = (r.paths || [])[0]
+      if (!v) return
+      const s = await post('/__pw/x/recorder-live-test', { game: g, video: v })
+      $('r-lres').textContent = s.error ? 'Could not test: ' + s.error : 'Testing (this takes a while)...'
+      clearTimeout(timer); timer = setTimeout(load, 1500)
+    }
+    o.addEventListener('mousedown', (e) => { if (e.target === o) close() })
+    $('r-test').onclick = async () => { $('r-status').textContent = 'Testing each encoder with a short capture of your screen...'; info.encoders = await post('/__pw/x/recorder-test'); fillEncoders(); $('r-status').textContent = 'Done.' }
+    $('r-save').onclick = async () => {
+      await post('/__pw/x/recorder', { engine: $('r-engine').value, whileRecording: $('r-while').value, engineDevice: $('r-device').value, recorderGpu: $('r-gpu').value === '' ? null : Number($('r-gpu').value), engineGpu: $('r-egpu').value === '' ? null : Number($('r-egpu').value), opts: { source: $('r-source').value, window: $('r-window').value, codec: $('r-codec').value, encoder: $('r-encoder').value, quality: $('r-quality').value, cursor: $('r-cursor').checked,
+        mode: $('r-mode').value, replaySeconds: Math.max(10, Math.min(1200, Number($('r-secs').value) || 60)), tracks: $('r-tracks').checked, extraApps: Array.from($('r-extra').selectedOptions).map((x) => x.value) } })
+      $('r-status').textContent = 'Saved.'
+      clearTimeout(timer); load()
+    }
+    load()
+  }
+
   // 1) sidebar entry, cloned from Powder's own "Auto Montages" item so it looks native
   function addNav() {
     if (document.querySelector('.pwrs-nav')) return
@@ -349,6 +511,14 @@
     if (ms) ms.outerHTML = '<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/><circle cx="12" cy="12" r="2"/></svg>'
     mc.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); open(true) }, true)
     clone.parentElement.insertBefore(mc, clone.nextSibling)
+    const rc = clone.cloneNode(true)
+    rc.classList.remove('pwrs-nav'); rc.classList.add('pwrs-nav-rec')
+    const rl = Array.from(rc.querySelectorAll('span')).find((s) => /Add/i.test(s.textContent || ''))
+    if (rl) rl.innerHTML = 'Recorder'
+    const rs = rc.querySelector('svg')
+    if (rs) rs.outerHTML = '<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4" fill="currentColor"/></svg>'
+    rc.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); openRecorder() }, true)
+    mc.parentElement.insertBefore(rc, mc.nextSibling)
   }
   // 2) "Game not listed?" link under the game picker in the analysis panel
   function addLink() {

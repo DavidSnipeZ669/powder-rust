@@ -462,7 +462,18 @@ fn save_inner(id: &str, rows: &Value) -> Result<usize> {
             score: prev.map(|d| d.score.clone()).unwrap_or_else(|| if longest <= 4 { "85".into() } else { "78".into() }),
             visible: prev.map(|d| d.visible.clone()).unwrap_or_else(|| "0.3".into()),
             offset: prev.map(|d| d.offset.clone()).unwrap_or_else(|| "0".into()),
-            exclude: prev.map(|d| d.exclude.clone()).unwrap_or_default(),
+            exclude: {
+                // words that rule this event out (e.g. "KILL CONFIRMED" for a kill), kept in the
+                // saved edits so they survive the game being rebuilt from more videos
+                let mut ex: Vec<String> = prev.map(|d| d.exclude.clone()).unwrap_or_default();
+                for w in r["exclude"].as_array().into_iter().flatten().filter_map(|w| w.as_str()) {
+                    let w = w.trim().replace('"', "").to_uppercase();
+                    if !w.is_empty() && !ex.contains(&w) {
+                        ex.push(w);
+                    }
+                }
+                ex
+            },
         };
         dets.push((d, display));
     }
@@ -634,7 +645,7 @@ pub fn reset(id: &str) -> Value {
 fn reinstall(id: &str) -> Result<()> {
     let eng = super::customgame::engine().context("the game engine is missing")?;
     let root = super::ctx().dist.root.clone();
-    let mut c = std::process::Command::new(&eng);
+    let mut c = super::rwrec::engine_cmd(&eng);
     c.current_dir(eng.parent().unwrap()).args(["powder", "install", id, "--powder"]).arg(&root);
     crate::gpu::HiddenExt::creation_flags_hidden(&mut c);
     let out = c.output()?;

@@ -88,8 +88,13 @@ pub fn set_run_on_startup(on: bool) {
 }
 
 /// Hide console windows of helper processes on Windows.
+pub const BELOW_NORMAL: u32 = 0x0000_4000; // BELOW_NORMAL_PRIORITY_CLASS
+pub const IDLE: u32 = 0x0000_0040; // IDLE_PRIORITY_CLASS
+
 pub trait HiddenExt {
     fn creation_flags_hidden(&mut self) -> &mut Self;
+    /// hidden, and at a lower priority so the game keeps the PC
+    fn creation_flags_hidden_prio(&mut self, prio: u32) -> &mut Self;
 }
 impl HiddenExt for std::process::Command {
     fn creation_flags_hidden(&mut self) -> &mut Self {
@@ -97,6 +102,14 @@ impl HiddenExt for std::process::Command {
         {
             use std::os::windows::process::CommandExt;
             self.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        self
+    }
+    fn creation_flags_hidden_prio(&mut self, _prio: u32) -> &mut Self {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            self.creation_flags(0x0800_0000 | _prio);
         }
         self
     }

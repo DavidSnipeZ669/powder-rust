@@ -76,7 +76,14 @@ impl NativeProcess {
         if let Some(a) = args {
             if !a.is_null() {
                 line.push(' ');
-                line.push_str(&a.to_string());
+                // HEVC/AV1 videos: Powder's tools get an H.264 copy
+                if self.command != "recorder" {
+                    let mut a = a.clone();
+                    crate::features::rwrec::for_native(&mut a);
+                    line.push_str(&a.to_string());
+                } else {
+                    line.push_str(&a.to_string());
+                }
             }
         }
         line.push('\n');
