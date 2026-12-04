@@ -10,6 +10,7 @@ use crate::http::Request;
 
 const SHIM: &str = include_str!("../assets/shim.js");
 const ADDGAME: &str = include_str!("../assets/addgame.js");
+const AREAS: &str = include_str!("../assets/areas.js");
 
 pub struct Ctx {
     pub host: Arc<Host>,
@@ -85,6 +86,9 @@ fn handle(ctx: &Ctx, req: Request) {
         js.extend_from_slice(&pre);
         return bytes(req, js, "text/javascript");
     }
+    if path == "/__pw/areas.js" {
+        return bytes(req, AREAS.replace("__PW_TOKEN__", &ctx.token).into_bytes(), "text/javascript");
+    }
     if path == "/__pw/addgame.js" {
         return bytes(req, ADDGAME.replace("__PW_TOKEN__", &ctx.token).into_bytes(), "text/javascript");
     }
@@ -144,7 +148,7 @@ fn handle(ctx: &Ctx, req: Request) {
     }
     if path == "/" || path == "/index.html" {
         let html = String::from_utf8_lossy(&ctx.dist.read("dist/renderer/index.html").unwrap_or_default()).to_string();
-        let html = html.replacen("<head>", "<head><script src=\"/__pw/preload.js\"></script><script src=\"/__pw/addgame.js\"></script>", 1);
+        let html = html.replacen("<head>", "<head><script src=\"/__pw/preload.js\"></script><script src=\"/__pw/addgame.js\"></script><script src=\"/__pw/areas.js\"></script>", 1);
         return bytes(req, html.into_bytes(), "text/html; charset=utf-8");
     }
     if let Some(rest) = path.strip_prefix("/splash/") {

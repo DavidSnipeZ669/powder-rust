@@ -15,3 +15,4 @@
 - New setting: what Add Game / Model Creation / training do while you record a game (keep going, slow down, pause).
 - Model Creation: you can now train a Rewind model for games Rewind already supports. It makes "<Game> (Rewind)", a copy with the official events plus a model trained on your videos; the official game stays as it is.
   Powder's own model for that game teaches the new one: it analyses each video first and its detections become training pictures (no decrypting).
+- New: **Areas** button on videos (or Ctrl+Shift+A): see where a game's text is read and drag/resize/redraw the boxes, then save (based on OverlayOCR.js).
